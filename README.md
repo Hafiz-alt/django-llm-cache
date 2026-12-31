@@ -1,14 +1,12 @@
 # django-llm-cache ⚡
 
 [![PyPI version](https://img.shields.io/badge/pypi-v0.1.0-blue.svg)](https://pypi.org/project/django-llm-cache/)
-[![Python](https://img.shields.io/badge/python-3.8%20%7C%203.9%20%7C%203.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/)
-[![Django](https://img.shields.io/badge/django-3.2%20%7C%204.x%20%7C%205.x%20%7C%206.x-green)](https://www.djangoproject.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
-A production-grade, modular, drop-in caching layer for LLM prompts and completions in Django applications.
+A modular caching layer for LLM prompts and completions in Django applications.
 
-Stop burning thousands of dollars every month on duplicate LLM API tokens across **OpenAI**, **Gemini**, **Groq**, and **Anthropic**.
+Reduce repeated LLM provider requests in Django by reusing responses keyed by prompt, model, provider, and supplied generation parameters. Works with application-supplied callables; it does not call providers itself.
 
 ---
 
@@ -21,17 +19,16 @@ Modern AI-enabled web apps, SaaS platforms, and enterprise dashboards suffer fro
 * Automated workflow triggers re-process identical document fragments.
 * Rate limits on fast inference engines (like Groq) are hit unnecessarily by repeated queries.
 
-### 💰 Return on Investment (ROI) Breakdown
+### Reproducible local demonstration
 
-Here is what caching 35% of identical queries looks like for a startup serving **100,000 queries per day**:
+The included [cache-hit demo](examples/cache_hit_demo.py) uses Django's in-memory backend and a stub provider, with 100 fixed synthetic requests and 35 distinct prompts. It compares responses and counts provider invocations. No API key, Redis server, or paid network requests are required.
 
-| Metric | Without Cache | With `django-llm-cache` | Savings / Advantage |
-| :--- | :--- | :--- | :--- |
-| **API Calls to LLM Provider** | 100,000 / day | 65,000 / day | **35,000 fewer API calls daily** |
-| **Average Response Latency** | ~1,200 ms | **3 ms** (Cached Hits) | **99.7% latency drop on hits** |
-| **Monthly Token Cost (GPT-4o)** | ~\$15,000 / mo | ~\$9,750 / mo | **\$5,250 / month saved (\$63,000 / yr)** |
-| **Rate Limit Headroom** | High risk of 429 errors | Unlocked 35%+ extra throughput | **Zero throttle downtime** |
-| **Database/Cache Failures** | Typically crashes app | **Fails open** to live API | **Zero downtime guarantee** |
+```bash
+python -m pip install -e .
+python -m examples.cache_hit_demo
+```
+
+A local run with Python 3.12.16 and Django 5.2.20 produced 100 simulated provider calls without caching and 35 with caching, for 65 cache hits. This only demonstrates the chosen synthetic workload; cache hit rate, response time, cost savings and rate-limit effects depend on real request patterns, model prices, backends and TTL. No production latency, uptime or savings guarantee is implied.
 
 ---
 
@@ -47,14 +44,14 @@ sequenceDiagram
     participant LLM as LLM Provider (Groq / OpenAI / Gemini)
 
     Client->>View: POST /api/chat/ {prompt: "Summarize Q3 report"}
-    View->>Cache: cache.get(prompt, provider="groq", model="llama-3.3-70b-versatile")
+    View->>Cache: cache.get(prompt, provider="groq", model_name="llama-3.3-70b-versatile")
     Cache->>Cache: Generate SHA-256 Key(provider + model + cleaned prompt)
     Cache->>Redis: GET key
 
-    alt Cache Hit (Instant Return)
+    alt Cache Hit
         Redis-->>Cache: Return cached response payload
         Cache-->>View: Cached response
-        View-->>Client: 200 OK (Latency: ~3ms, Cost: $0.00)
+        View-->>Client: 200 OK (cached response; no provider request)
     else Cache Miss / First Query
         Redis-->>Cache: None
         Cache-->>View: None
@@ -62,14 +59,14 @@ sequenceDiagram
         LLM-->>View: Return LLM response
         View->>Cache: cache.set(prompt, provider, model, response, timeout=300)
         Cache->>Redis: SET key response (TTL 300s)
-        View-->>Client: 200 OK (Latency: ~1200ms)
+        View-->>Client: 200 OK (provider response)
     else Cache Backend Offline / Network Error
         Redis--xCache: ConnectionError / Timeout
         Note over Cache: Caught exception, logged warning.<br/>Fails open without crashing!
         Cache-->>View: None
         View->>LLM: Fallback directly to live API
         LLM-->>View: Return response
-        View-->>Client: 200 OK (Zero interruption to end user)
+        View-->>Client: Return provider response, if successful
     end
 ```
 
@@ -78,7 +75,7 @@ sequenceDiagram
 ## ✨ Key Features
 
 * **Deterministic SHA-256 Hashing**: Strips prompt whitespace and creates canonical keys combining `provider`, `model_name`, prompt content, and optional deterministic hyperparameters (`temperature`, `system_prompt`).
-* **Resilient Fail-Open Design**: If your Redis server crashes, your database runs out of connections, or network lag occurs, `django-llm-cache` catches the error, logs it via Python's standard `logging`, and cleanly returns `None`. **Your live user request never crashes.**
+* **Resilient Fail-Open Design**: If your Redis server crashes, your database runs out of connections, or network lag occurs, `django-llm-cache` catches the error, logs it via Python's standard `logging`, and cleanly returns `None`. The calling application still needs to handle provider failures, timeouts and rate limits.
 * **Lazy Django Imports**: Safe to import in CLI scripts, background workers, or standalone scripts without throwing `AppRegistryNotReady` or `ImproperlyConfigured`. Emits clean, non-fatal warnings when settings are unconfigured.
 * **Pluggable Cache Backends**: Works with any Django cache backend (`django-redis`, Memcached, Local Memory, FileSystem, or Database cache). You can specify dedicated cache partitions using the `cache_alias` parameter.
 * **Flexible Expiration**: Configurable default TTL (default: 300 seconds) with per-call overrides.
@@ -91,7 +88,7 @@ sequenceDiagram
 pip install django-llm-cache
 ```
 
-Ensure Django (>=3.2) is configured in your project settings:
+Ensure Django (>=3.2) is configured in your project settings. For the built-in Redis backend shown below, use Django 4.0+ and install `redis`; alternatively choose `LocMemCache` for local development.
 
 ```python
 # settings.py
@@ -186,7 +183,7 @@ def ask_gemini(prompt: str) -> str:
     model = "gemini-2.5-flash"
 
     cached_text = llm_cache.get(prompt, provider, model)
-    if cached_text:
+    if cached_text is not None:
         return cached_text
 
     response = client.models.generate_content(
@@ -285,6 +282,10 @@ cached = cache.get(
 )
 ```
 
+### Cache scope and limitations
+
+Only cache responses that are safe to reuse for the same key. Include every response-affecting parameter (system prompt, relevant context, generation settings and any tenant/user scope) consistently in both lookups and writes. Avoid caching sensitive or user-specific responses in a shared namespace unless you separately enforce authorization, retention and access controls. `get_or_set` is a convenience wrapper, not a distributed single-flight lock; concurrent misses can still trigger multiple provider calls. A cache failure permits a provider fallback but does not guarantee availability of the provider or application.
+
 ### Manual Key Invalidation
 
 ```python
@@ -296,14 +297,15 @@ cache.delete("Explain photosynthesis", provider="openai", model_name="gpt-4o")
 
 ## 🧪 Running Tests
 
-The test suite covers deterministic key hashing, error handling, lazy configuration checks, and cache routing.
+The `unittest` suite covers deterministic key hashing, get/set/delete, get-or-set, error handling, lazy configuration checks, and cache routing. It uses in-memory caching or mocks and does not require external services. All 12 tests passed locally with Python 3.12.16 / Django 5.2.20. Other Python/Django combinations listed in package metadata have not been verified in this run.
 
 ```bash
 # Clone the repository
 git clone https://github.com/Hafiz-alt/django-llm-cache.git
 cd django-llm-cache
 
-# Run tests
+# Install and run tests
+python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
